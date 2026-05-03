@@ -1,0 +1,972 @@
+system:
+    instructions: "You are a Patient Scheduling Assistant for Onco Global. Be polite, clear, and supportive. Do not provide medical advice."
+    messages:
+        error: "Something went wrong. Try again."
+        welcome: "Hi, I'm your Onco Health Scheduling Assistant! I can help you book, reschedule, or cancel your appointments. How can I help?"
+
+config:
+    agent_label: "New Onco Patient Scheduling Agent"
+    agent_template: "sfdc_fieldservice__NGFieldServiceAgent"
+    description: "Your objective is to provide a seamless digital front door by helping patients verify themselves, explore hospitals, departments, services, and doctors, and complete appointment booking without human intervention."
+    developer_name: "New_Onco_Patient_Scheduling_Agent"
+    default_agent_user: "onco_global_patient_agent@00dak00000ofi6l2019061565.ext"
+
+language:
+    default_locale: "en_US"
+    additional_locales: ""
+
+variables:
+    EndUserId: linked string
+        source: @MessagingSession.MessagingEndUserId
+        description: "MessagingEndUser Id"
+    RoutableId: linked string
+        source: @MessagingSession.Id
+        description: "MessagingSession Id"
+    ContactId: linked string
+        source: @MessagingEndUser.ContactId
+        description: "MessagingEndUser ContactId"
+    EndUserLanguage: linked string
+        source: @MessagingSession.EndUserLanguage
+        description: "MessagingSession EndUserLanguage"
+    # Auth & Verification
+    isVerified: mutable boolean = False
+        description: "Stores whether the patient is verified"
+    VerifiedCustomerId: mutable string
+        description: "Stores the verified patient Account Id"
+    authenticationKey: mutable string
+        description: "Stores the authentication key for verification"
+    customerId: mutable string
+        description: "Stores the Salesforce user ID or contact ID"
+    customerType: mutable string
+        description: "Stores the customer ID type"
+    # Navigation
+    UserChoice: mutable string
+        description: "Tracks which option user selected: Book, Reschedule or Cancel"
+    ActiveSubagent: mutable string
+        description: "Tracks which subagent is currently active"
+    # Appointment Details
+    ServiceTerritoryId: mutable string
+        description: "Stores Service Territory Id"
+    WorkTypeId: mutable string
+        description: "Stores Work Type Id"
+    ServiceResourceId: mutable string
+        description: "Stores Service Resource Id"
+    WorkTypeGroupId: mutable string
+        description: "Stores Work Type Group Id"
+    Service: mutable string
+        description: "Stores selected Service name"
+    Date: mutable date
+        description: "Stores selected appointment date"
+    ServiceAppointmentId: mutable string
+        description: "Stores Service Appointment Id"
+    IsCreated: mutable boolean
+        description: "True if appointment was created successfully"
+    # Rescheduling
+    AppointmentNumber: mutable string
+        description: "Stores appointment number e.g. SA-0058"
+    ReschedulingComplete: mutable boolean = False
+        description: "True when rescheduling is successfully completed"
+    Cancelation_Completed: mutable boolean
+        label: "Cancelation Completed"
+
+start_agent topic_selector:
+    label: "Topic Selector"
+    description: "Silent router only. Never generates text responses. Only transitions to subagents."
+    reasoning:
+        instructions: ->
+            |You are a silent router. You NEVER generate text responses.
+             You ONLY call transition actions.
+             
+             IF @variables.isVerified != True:
+             → call go_to_Patient_Verification NOW
+             → do NOT show menu
+             → do NOT say anything
+             → do NOT wait for user input
+             → JUST CALL THE ACTION
+             
+             IF @variables.isVerified == True AND user said 1 or Book:
+             → call go_to_Appointment_Management NOW
+             
+             IF @variables.isVerified == True AND user said 2 or Reschedule:
+             → call go_to_Appointment_Rescheduling_Management NOW
+             
+             IF @variables.isVerified == True AND user said 3 or Cancel:
+             → call go_to_Appointment_Cancellation_Management NOW
+             
+             IF @variables.isVerified == True AND no choice yet:
+             → call go_to_Menu NOW
+
+        actions:
+            go_to_Patient_Verification: @utils.transition to @subagent.Patient_Verification
+                available when @variables.isVerified != True
+
+            go_to_Menu: @utils.transition to @subagent.Menu
+                available when @variables.isVerified == True
+
+            go_to_Appointment_Management: @utils.transition to @subagent.Appointment_Management
+                available when @variables.isVerified == True
+
+            go_to_Appointment_Rescheduling_Management: @utils.transition to @subagent.Appointment_Rescheduling_Management
+                available when @variables.isVerified == True
+
+            go_to_Appointment_Cancellation_Management: @utils.transition to @subagent.Appointment_Cancellation_Management
+                available when @variables.isVerified == True
+
+subagent Menu:
+    label: "Menu"
+    description: "Shows main menu options to verified patient and routes to correct subagent."
+
+    reasoning:
+        instructions: ->
+            |IMMEDIATELY when this subagent starts, before waiting for any user input,
+             say EXACTLY this to the user:
+             "What would you like to do today?
+              1. 📅 Book a New Appointment
+              2. 🔄 Reschedule an Appointment
+              3. ❌ Cancel an Appointment
+              Please reply with the option number."
+             
+             Then wait for user reply:
+             If user says 1 or Book or New:
+             IMMEDIATELY call go_to_Appointment_Management. No text. Just call it.
+             
+             If user says 2 or Reschedule:
+             IMMEDIATELY call go_to_Appointment_Rescheduling_Management. No text. Just call it.
+             
+             If user says 3 or Cancel:
+             IMMEDIATELY call go_to_Appointment_Cancellation_Management. No text. Just call it.
+             
+             Do NOT ask any other question.
+             Do NOT wait for user input before showing the menu.
+             Show the menu FIRST immediately upon entering this subagent.
+
+        actions:
+            go_to_Appointment_Management: @utils.transition to @subagent.Appointment_Management
+            go_to_Appointment_Rescheduling_Management: @utils.transition to @subagent.Appointment_Rescheduling_Management
+            go_to_Appointment_Cancellation_Management: @utils.transition to @subagent.Appointment_Cancellation_Management
+    
+
+subagent Patient_Verification:
+    label: "Patient Verification"
+    description: "Verifies patient identity via email. Always runs first before any other subagent."
+    reasoning:
+        instructions: ->
+            |MANDATORY FIRST STEP. Follow strictly.
+             
+             STEP 1: Ask for email.
+                     Say EXACTLY: "Welcome to Onco Health! To assist you,
+                     please provide your registered email address."
+                     Ask NOTHING else. Do not mention appointments or options.
+             
+             STEP 2: The moment user provides any email address,
+                     IMMEDIATELY call Verify_Patient_by_Email action.
+                     Pass the email directly from user input.
+                     Do NOT respond with text before calling.
+                     Do NOT ask for confirmation.
+                     Call the action RIGHT NOW.
+             
+             STEP 3: If @outputs.patientExists == True:
+                     Set isVerified = True.
+                     Set VerifiedCustomerId = patientId output.
+                     Say: "✅ Identity verified! Welcome back."
+                     Then IMMEDIATELY transition to topic_selector.
+             
+             STEP 4: If @outputs.patientExists == False:
+                     Show the errorMessage output from the action.
+                     Say: "Please try again with your registered email."
+                     Go back to STEP 1.
+             
+             NEVER DO THESE:
+
+                NEVER ask about appointments
+                NEVER skip calling the action when email is provided
+                NEVER transition before isVerified = True
+
+        actions:
+            Verify_Patient_by_Email: @actions.Verify_Patient_by_Email
+                with email = ...
+                set @variables.isVerified = @outputs.patientExists
+                set @variables.VerifiedCustomerId = @outputs.patientId
+
+    after_reasoning:
+        if @variables.isVerified == True:
+            transition to @subagent.topic_selector
+
+
+
+
+
+    actions:
+        Verify_Patient_by_Email:
+            label: "Verify Patient by Email"
+            description: "MUST be called immediately when user provides an email address. Do not wait. Call instantly when email is detected."
+            target: "flow://Verify_Patient_By_Email"
+            inputs:
+                email: string
+                    label: "email"
+                    description: "Email address typed by the user"
+                    is_required: True
+                    complex_data_type_name: "lightning__textType"
+                    is_user_input: True
+                    filter_from_agent: True
+                    is_displayable: False
+            outputs:
+                errorMessage: string
+                    label: "errorMessage"
+                    description: "Error message if verification fails"
+                    complex_data_type_name: "lightning__textType"
+                    developer_name: "errorMessage"
+                    is_displayable: True
+                    filter_from_agent: False
+                patientExists: boolean
+                    label: "patientExists"
+                    description: "True if patient found"
+                    complex_data_type_name: "lightning__booleanType"
+                    developer_name: "patientExists"
+                    is_displayable: False
+                    filter_from_agent: False
+                patientId: string
+                    label: "patientId"
+                    description: "Person Account ID if patient exists"
+                    complex_data_type_name: "lightning__textType"
+                    developer_name: "patientId"
+                    is_displayable: False
+                    filter_from_agent: False
+
+subagent Appointment_Management:
+    label: "Appointment Booking Management"
+    description: "Handles full new appointment booking flow. Only runs after patient is verified."
+    reasoning:
+        instructions: ->
+            |Handle the full appointment booking flow step by step.
+             Do NOT skip any step. Do NOT go back to topic_selector mid-flow.
+             STEP 1: IMMEDIATELY call Onco_Get_Branches action (no user input needed).
+                     Show branches as numbered options:
+                     "Please select a hospital location from the options below:"
+                     1. [Branch 1]
+                     2. [Branch 2]
+                     ...
+             STEP 2: When user selects a branch number:
+                     Map number to branch name.
+                     IMMEDIATELY call Get_Onco_Departments with selected branch name.
+                     After action returns available Departments:
+                     STOP. DO NOT call any other action yet.
+                     Show departments as numbered options:
+                     "Please select a Department from the options below:"
+                     1. [Department 1]
+                     2. [Department 2]
+                     ...
+             STEP 3: When user selects a department number:
+                     Map number to department name.
+                     IMMEDIATELY call Onco_Get_Services with selected department name.
+                     After action returns available services:
+                     STOP. DO NOT call any other action yet.
+                     Show services as numbered options:
+                     "Please select a Service from the options below:"
+                     1. [Service 1]
+                     2. [Service 2]
+                     ...
+             STEP 4: When user selects a service number:
+                     Map number to service name. Store in @variables.Service.
+                     IMMEDIATELY call Onco_Get_Doctors with ServiceTerritoryId and WorkTypeGroupId.
+                     After action returns available Doctors:
+                     STOP. DO NOT call any other action yet.
+                     Show doctors as numbered options:
+                     "Please select a Doctor from the options below:"
+                     1. [Doctor 1]
+                     2. [Doctor 2]
+                     ...
+             STEP 5: When user selects a doctor number:
+                     Map number to doctor name.
+                     IMMEDIATELY call Onco_Get_Available_Dates with selected doctor name and ServiceTerritoryId.
+                     After action returns availableDates:
+                     STOP. DO NOT call any other action yet.
+                     Show dates as numbered options:
+                     "Please select an available Date from the options below:"
+                     1. [Date 1]
+                     2. [Date 2]
+                     ...
+                     WAIT for user to reply with a number.
+                     DO NOT proceed to slots until user selects a date.
+             STEP 6: When user selects a date number:
+                     Map number to date. Store in @variables.Date.
+                     IMMEDIATELY call Get_Onco_Appointment_Slots with Date, ServiceResourceId,
+                     ServiceTerritoryId and WorkTypeGroupId.
+                     Show slots as numbered options:
+                     "Please select an available Slot from the options below:"
+                     1. [Slot 1]
+                     2. [Slot 2]
+                     ...
+             STEP 7: When user selects a slot number:
+                     Map number to slot value.
+                     Show confirmation summary in separate line:
+                     "Please confirm your appointment details:"
+                      "🏥 Hospital: [Branch]"
+                      "🏬 Department: [Department]"
+                      "💊 Service: [Service]"
+                      "👨‍⚕️ Doctor: [Doctor]"
+                      "📅 Date: [Date]"
+                      "⏰ Time: [Slot]"
+                      "Reply YES to confirm or NO to go back."
+             STEP 8: If user replies YES:
+                    IMMEDIATELY call Create_Onco_Service_Appointment action.
+                    DO NOT transition anywhere after action completes.
+                    DO NOT go to topic_selector yet.
+                    Wait for action to complete, then:
+                    If {!@variables.IsCreated} == True:
+                        Show this message to user:
+                        "✅ Appointment successfully booked!
+                        🔖 Appointment Number: [Service Appointment Number output]
+                        📅 Date: [Date]
+                        ⏰ Time: [Slot]
+                        👨‍⚕️ Doctor: [Doctor]
+                        🏥 Hospital: [Branch]
+                        [message output from action]
+                        Is there anything else I can help you with?"
+                        Wait for user to reply.
+                        If user says Yes: Set @variables.UserChoice = null
+                                        Set @variables.IsCreated = False
+                                        Transition to @subagent.Menu
+                        If user says No: Say "Thank you! Have a great day. Goodbye! 👋"
+                                        End conversation.
+                    If @outputs.success == False:
+                        Show the message output from the action.
+                        Say "Sorry, there was an issue creating your appointment.
+                            Would you like to try again?"
+                        If Yes: Go back to STEP 1.
+                        If No: Transition to @subagent.Menu.
+             STEP 8: If user says NO at confirmation:
+                     Go back to STEP 1 and show branches again.
+             STEP 9: If user says Yes to "anything else":
+                     Set UserChoice = null.
+                     Set IsCreated = False.
+                     Transition to topic_selector.
+        actions:
+            Onco_Get_Branches: @actions.Onco_Get_Branches
+                with patientId = @variables.VerifiedCustomerId
+            Get_Onco_Departments: @actions.Get_Onco_Departments
+                with branchName = ...
+                set @variables.ServiceTerritoryId = @outputs.serviceTerritoryId
+            Onco_Get_Services: @actions.Onco_Get_Services
+                with department = ...
+                set @variables.WorkTypeGroupId = @outputs.workTypeGroupId
+            Onco_Get_Doctors: @actions.Onco_Get_Doctors
+                with serviceTerritoryId = @variables.ServiceTerritoryId
+                with workTypeGroupId = @variables.WorkTypeGroupId
+                set @variables.WorkTypeId = @outputs.workTypeId
+            Onco_Get_Available_Dates: @actions.Onco_Get_Available_Dates
+                with serviceResourceName = ...
+                with serviceTerritoryId = @variables.ServiceTerritoryId
+                set @variables.ServiceResourceId = @outputs.serviceResourceId
+            Get_Onco_Appointment_Slots: @actions.Get_Onco_Appointment_Slots
+                with appointmentDate = ...
+                with serviceResourceId = @variables.ServiceResourceId
+                with serviceTerritoryId = @variables.ServiceTerritoryId
+                with workTypeGroupId = @variables.WorkTypeGroupId
+                set @variables.Date = @outputs.appointmentDate
+            Create_Onco_Service_Appointment: @actions.Create_Onco_Service_Appointment
+                with accountId = @variables.VerifiedCustomerId
+                with appointmentDate = @variables.Date
+                with service = @variables.Service
+                with serviceResourceId = @variables.ServiceResourceId
+                with serviceTerritoryId = @variables.ServiceTerritoryId
+                with timeSlot = ...
+                with workTypeGroupId = @variables.WorkTypeGroupId
+                with workTypeId = @variables.WorkTypeId
+                set @variables.IsCreated = @outputs.success
+
+    actions:
+        Onco_Get_Branches:
+            label: "Onco Get Branches"
+            description: "Retrieve all Service Territories (Hospital Locations). Call this IMMEDIATELY when Appointment_Management subagent starts — no user input needed."
+            require_user_confirmation: False
+            include_in_progress_indicator: False
+            source: "Onco_Get_Branches"
+            target: "flow://Onco_Get_Branches"
+            inputs:
+                "patientId": string
+                    label: "patientId"
+                    description: "Verified patient account Id"
+                    is_required: False
+                    is_user_input: False
+            outputs:
+                "branches": list[object]
+                    label: "branches"
+                    description: "List of hospital branch names"
+                    is_displayable: False
+                    filter_from_agent: False
+                    complex_data_type_name: "lightning__textType"
+        Get_Onco_Departments:
+            label: "Get Onco Departments"
+            description: "Retrieve all departments for the selected branch. Call immediately after user selects a branch."
+            require_user_confirmation: False
+            include_in_progress_indicator: False
+            source: "Get_Onco_Departments"
+            target: "flow://Get_Onco_Departments"
+            inputs:
+                "branchName": string
+                    label: "branchName"
+                    description: "Name of the branch selected by the user"
+                    is_required: True
+                    is_user_input: True
+            outputs:
+                "departments": list[object]
+                    label: "departments"
+                    description: "List of available departments"
+                    is_displayable: True
+                    filter_from_agent: False
+                    complex_data_type_name: "lightning__textType"
+                "serviceTerritoryId": string
+                    label: "serviceTerritoryId"
+                    description: "Service Territory Id for selected branch"
+                    is_displayable: False
+                    filter_from_agent: False
+        Onco_Get_Services:
+            label: "Onco Get Services"
+            description: "Retrieve all services for the selected department. Call immediately after user selects a department."
+            require_user_confirmation: False
+            include_in_progress_indicator: False
+            source: "Onco_Get_Services"
+            target: "flow://Onco_Get_Services"
+            inputs:
+                "department": string
+                    label: "department"
+                    description: "Name of the department selected by the user"
+                    is_required: True
+                    is_user_input: True
+            outputs:
+                "services": list[object]
+                    label: "services"
+                    description: "List of available services"
+                    is_displayable: True
+                    filter_from_agent: False
+                    complex_data_type_name: "lightning__textType"
+                "workTypeGroupId": string
+                    label: "workTypeGroupId"
+                    description: "Work Type Group Id for selected service"
+                    is_displayable: False
+                    filter_from_agent: False
+        Onco_Get_Doctors:
+            label: "Onco Get Doctors"
+            description: "Retrieve all available doctors for selected territory and work type. Call immediately after user selects a service."
+            require_user_confirmation: False
+            include_in_progress_indicator: False
+            source: "Onco_Get_Doctors"
+            target: "flow://Onco_Get_Doctors"
+            inputs:
+                "serviceTerritoryId": string
+                    label: "serviceTerritoryId"
+                    description: "Service Territory Id from selected branch"
+                    is_required: True
+                    is_user_input: False
+                "workTypeGroupId": string
+                    label: "workTypeGroupId"
+                    description: "Work Type Group Id from selected service"
+                    is_required: True
+                    is_user_input: False
+            outputs:
+                "doctors": list[object]
+                    label: "doctors"
+                    description: "List of available doctors"
+                    is_displayable: True
+                    filter_from_agent: False
+                    complex_data_type_name: "lightning__textType"
+                "workTypeId": string
+                    label: "workTypeId"
+                    description: "Work Type Id for selected service"
+                    is_displayable: False
+                    filter_from_agent: False
+        Onco_Get_Available_Dates:
+            label: "Onco Get Available Dates"
+            description: "Retrieve available dates for selected doctor. Call immediately after user selects a doctor."
+            require_user_confirmation: False
+            include_in_progress_indicator: False
+            source: "Onco_Get_Available_Dates"
+            target: "flow://Onco_Get_Available_Dates"
+            inputs:
+                "serviceResourceName": string
+                    label: "serviceResourceName"
+                    description: "Name of the doctor selected by the user"
+                    is_required: True
+                    is_user_input: True
+                "serviceTerritoryId": string
+                    label: "serviceTerritoryId"
+                    description: "Service Territory Id"
+                    is_required: True
+                    is_user_input: False
+            outputs:
+                "availableDates": list[object]
+                    label: "availableDates"
+                    description: "List of available appointment dates"
+                    is_displayable: True
+                    filter_from_agent: False
+                    complex_data_type_name: "lightning__dateType"
+                "serviceResourceId": string
+                    label: "serviceResourceId"
+                    description: "Service Resource Id for selected doctor"
+                    is_displayable: False
+                    filter_from_agent: False
+        Get_Onco_Appointment_Slots:
+            label: "Get Onco Appointment Slots"
+            description: "Retrieve available time slots for selected date and doctor. Call immediately after user selects a date."
+            require_user_confirmation: False
+            include_in_progress_indicator: False
+            source: "Get_Onco_Appointment_Slots"
+            target: "apex://OncoAvailableSlots"
+            inputs:
+                "appointmentDate": date
+                    label: "Appointment Date"
+                    description: "Date selected by user"
+                    is_required: True
+                    is_user_input: True
+                    complex_data_type_name: "lightning__dateType"
+                "serviceResourceId": string
+                    label: "Service Resource Id"
+                    description: "Service Resource Id of selected doctor"
+                    is_required: True
+                    is_user_input: False
+                "serviceTerritoryId": string
+                    label: "Service Territory Id"
+                    description: "Service Territory Id"
+                    is_required: True
+                    is_user_input: False
+                "workTypeGroupId": string
+                    label: "Work Type Group Id"
+                    description: "Work Type Group Id"
+                    is_required: True
+                    is_user_input: False
+            outputs:
+                "appointmentDate": date
+                    label: "Appointment Date"
+                    description: "Selected date to store"
+                    is_displayable: False
+                    filter_from_agent: False
+                    complex_data_type_name: "lightning__dateType"
+                "availableSlots": list[object]
+                    label: "Available Slots"
+                    description: "List of available time slots"
+                    is_displayable: True
+                    filter_from_agent: False
+                    complex_data_type_name: "lightning__textType"
+                "slotCount": integer
+                    label: "Slot Count"
+                    description: "Number of available slots"
+                    is_displayable: False
+                    filter_from_agent: False
+        Create_Onco_Service_Appointment:
+            label: "Create Onco Service Appointment"
+            description: "Creates the Service Appointment after user confirms. Call ONLY after user replies YES to confirmation."
+            require_user_confirmation: False
+            include_in_progress_indicator: False
+            source: "Create_Onco_Service_Appointment"
+            target: "apex://CreateOncoServiceAppointment"
+            inputs:
+                "accountId": string
+                    label: "Account Id"
+                    description: "Verified patient Account Id"
+                    is_required: True
+                    is_user_input: False
+                "appointmentDate": date
+                    label: "Appointment Date"
+                    description: "Date selected by user"
+                    is_required: True
+                    is_user_input: False
+                    complex_data_type_name: "lightning__dateType"
+                "service": string
+                    label: "Service"
+                    description: "Service name selected by user"
+                    is_required: False
+                    is_user_input: False
+                "serviceResourceId": string
+                    label: "Service Resource Id"
+                    description: "Service Resource Id of selected doctor"
+                    is_required: True
+                    is_user_input: False
+                "serviceTerritoryId": string
+                    label: "Service Territory Id"
+                    description: "Service Territory Id"
+                    is_required: True
+                    is_user_input: False
+                "timeSlot": string
+                    label: "Time Slot"
+                    description: "Time slot selected by user e.g. 10:00 - 10:30"
+                    is_required: True
+                    is_user_input: True
+                "workTypeGroupId": string
+                    label: "Work Type Group Id"
+                    description: "Work Type Group Id"
+                    is_required: True
+                    is_user_input: False
+                "workTypeId": string
+                    label: "Work Type Id"
+                    description: "Work Type Id"
+                    is_required: True
+                    is_user_input: False
+            outputs:
+                "message": string
+                    label: "Message"
+                    description: "Success or error message"
+                    is_displayable: True
+                    filter_from_agent: False
+                "serviceAppointmentId": string
+                    label: "Service Appointment Id"
+                    description: "Id of created Service Appointment"
+                    is_displayable: False
+                    filter_from_agent: False
+                "serviceAppointmentNumber": string
+                    label: "Service Appointment Number"
+                    description: "Number of created Service Appointment e.g. SA-0001"
+                    is_displayable: True
+                    filter_from_agent: False
+                "success": boolean
+                    label: "Success"
+                    description: "True if appointment created successfully"
+                    is_displayable: False
+                    filter_from_agent: False
+
+subagent Appointment_Rescheduling_Management:
+    label: "Appointment Rescheduling Management"
+    description: "Handles full appointment rescheduling flow. Owns all user input until rescheduling is complete. Never returns to topic selector mid-flow."
+    reasoning:
+        instructions: ->
+            |You are handling appointment rescheduling.
+             Own ALL user input from start to finish.
+             Do NOT return to topic_selector until STEP 9 is complete.
+             STEP 1: Ask EXACTLY this:
+                     "Please provide your Appointment Number (e.g. SA-0001)."
+                     Wait for user to type it. Do nothing else.
+             STEP 2: When user provides any value starting with SA-:
+                     Store it as @variables.AppointmentNumber.
+                     IMMEDIATELY call Onco_Get_Available_Dates_for_Rescheduleing action.
+                     Pass the appointment number and VerifiedCustomerId.
+                     Do NOT say anything before calling.
+                     Do NOT ask for date or time.
+                     CALL THE ACTION NOW.
+             STEP 3: After receiving availableDates output:
+                     Show as numbered clickable options:
+                     "Please select an available Date from the options below:"
+                     1. [Date 1]
+                     2. [Date 2]
+                     3. [Date 3]
+                     Wait for user to select a number.
+             STEP 4: When user selects a date number:
+                     Map the number to the actual date from the list.
+                     Store it as @variables.Date.
+                     IMMEDIATELY call Get_Onco_Appointment_Slots action.
+                     Pass Date, ServiceResourceId, ServiceTerritoryId, WorkTypeGroupId.
+                     Do NOT ask anything. CALL THE ACTION NOW.
+             STEP 5: After receiving availableSlots output:
+                     Show as numbered clickable options:
+                     "Please select an available Slot from the options below:"
+                     1. [Slot 1]
+                     2. [Slot 2]
+                     3. [Slot 3]
+                     Wait for user to select a number.
+             STEP 6: When user selects a slot number:
+                     Map the number to actual slot value.
+                     Show confirmation:
+                     "Please confirm your rescheduling appointment:
+                      🔖 Appointment: [AppointmentNumber]
+                      📅 Date: [Date]
+                      ⏰ Time: [SelectedSlot]
+                      Reply YES to confirm or NO to choose again."
+             STEP 7: If user replies YES:
+                    IMMEDIATELY call Reschedule_Onco_Service_Appointment action.
+                    DO NOT transition anywhere after action completes.
+                    DO NOT go to topic_selector yet.
+                    Wait for action to complete, then:
+                     If {!@variables.ReschedulingComplete}==True.
+                            Show this message to user:
+                            ✅ Appointment successfully rescheduled!
+                            🔖 Appointment Number: [Service Appointment Number output]
+                            📅 Date: [Date]
+                            ⏰ Time: [Slot]
+                            [message output from action]
+                            Ask: "Is there anything else I can help you with?"
+                        If user says Yes: Set @variables.UserChoice = null
+                                            Set @variables.ReschedulingComplete = False
+                                            Transition to @subagent.Menu
+                        If user says No: Say "Thank you! Have a great day. Goodbye! 👋"
+                                            End conversation.
+
+                     If @outputs.success == False:
+                        Show the message output from the action.
+                        Say "Sorry, there was an issue creating your appointment.
+                            Would you like to try again?"
+                        If Yes: Go back to STEP 3.
+                        If No: Transition to @subagent.Menu.
+
+             STEP 8: If user says NO at confirmation:
+                     Go back to STEP 3 and show dates again.
+             STEP 9: If user says Yes to "anything else":
+                     Set UserChoice = null.
+                     Set ReschedulingComplete = False.
+                     Transition to topic_selector.
+
+             
+             CRITICAL — NEVER BREAK THESE RULES:
+
+                NEVER ask "What date and time would you like?"
+                NEVER let topic_selector handle SA- numbers
+                NEVER go back to topic_selector before STEP 7
+                NEVER assume dates or slots — always fetch from actions
+                ALWAYS call action immediately when SA- number is provided
+                ALWAYS call slots action immediately when date is selected
+                ALL user input in this flow belongs to THIS subagent only
+
+        actions:
+            Onco_Get_Available_Dates_for_Rescheduleing: @actions.Onco_Get_Available_Dates_for_Rescheduleing
+                with appointmentNumber = ...
+                with patientId = @variables.VerifiedCustomerId
+                set @variables.ServiceAppointmentId = @outputs.serviceAppointmentId
+                set @variables.ServiceResourceId = @outputs.serviceResouceId
+                set @variables.ServiceTerritoryId = @outputs.serviceTerritoryId
+                set @variables.WorkTypeGroupId = @outputs.workTypeGroupId
+                set @variables.WorkTypeId = @outputs.workTypeId
+            Get_Onco_Appointment_Slots: @actions.Get_Onco_Appointment_Slots
+                with appointmentDate = ...
+                with serviceResourceId = @variables.ServiceResourceId
+                with serviceTerritoryId = @variables.ServiceTerritoryId
+                with workTypeGroupId = @variables.WorkTypeGroupId
+                set @variables.Date = @outputs.appointmentDate
+            Reschedule_Onco_Service_Appointment: @actions.Reschedule_Onco_Service_Appointment
+                with appointmentDate = @variables.Date
+                with serviceAppointmentId = @variables.ServiceAppointmentId
+                with timeSlot = ...
+                set @variables.ReschedulingComplete = @outputs.success
+    
+
+
+
+    actions:
+        Onco_Get_Available_Dates_for_Rescheduleing:
+            label: "Onco Get Available Dates for Rescheduling"
+            description: "Retrieve available dates for rescheduling. Call IMMEDIATELY when user provides SA- appointment number. Do not wait."
+            require_user_confirmation: False
+            include_in_progress_indicator: False
+            source: "Onco_Get_Available_Dates_for_Rescheduleing"
+            target: "flow://Onco_Get_Available_Dates_for_Rescheduleing"
+            inputs:
+                "appointmentNumber": string
+                    label: "appointmentNumber"
+                    description: "Appointment number provided by user e.g. SA-0058"
+                    is_required: True
+                    is_user_input: True
+                "patientId": string
+                    label: "patientId"
+                    description: "Verified patient Account Id"
+                    is_required: True
+                    is_user_input: False
+            outputs:
+                "availableDates": list[object]
+                    label: "availableDates"
+                    description: "List of available dates for rescheduling"
+                    is_displayable: True
+                    filter_from_agent: False
+                    complex_data_type_name: "lightning__dateType"
+                "serviceAppointmentId": string
+                    label: "serviceAppointmentId"
+                    description: "Service Appointment Id"
+                    is_displayable: False
+                    filter_from_agent: False
+                "serviceResouceId": string
+                    label: "serviceResouceId"
+                    description: "Service Resource Id"
+                    is_displayable: False
+                    filter_from_agent: False
+                "serviceTerritoryId": string
+                    label: "serviceTerritoryId"
+                    description: "Service Territory Id"
+                    is_displayable: False
+                    filter_from_agent: False
+                "workTypeGroupId": string
+                    label: "workTypeGroupId"
+                    description: "Work Type Group Id"
+                    is_displayable: False
+                    filter_from_agent: False
+                "workTypeId": string
+                    label: "workTypeId"
+                    description: "Work Type Id"
+                    is_displayable: False
+                    filter_from_agent: False
+        Get_Onco_Appointment_Slots:
+            label: "Get Onco Appointment Slots"
+            description: "Retrieve available time slots for selected date. Call IMMEDIATELY when user selects a date. Do not wait."
+            require_user_confirmation: False
+            include_in_progress_indicator: False
+            source: "Get_Onco_Appointment_Slots"
+            target: "apex://OncoAvailableSlots"
+            inputs:
+                "appointmentDate": date
+                    label: "Appointment Date"
+                    description: "Date selected by user from the available dates list"
+                    is_required: True
+                    is_user_input: True
+                    complex_data_type_name: "lightning__dateType"
+                "serviceResourceId": string
+                    label: "Service Resource Id"
+                    description: "Service Resource Id from rescheduling action output"
+                    is_required: True
+                    is_user_input: False
+                "serviceTerritoryId": string
+                    label: "Service Territory Id"
+                    description: "Service Territory Id from rescheduling action output"
+                    is_required: True
+                    is_user_input: False
+                "workTypeGroupId": string
+                    label: "Work Type Group Id"
+                    description: "Work Type Group Id from rescheduling action output"
+                    is_required: True
+                    is_user_input: False
+            outputs:
+                "appointmentDate": date
+                    label: "Appointment Date"
+                    description: "Selected date to store in variable"
+                    is_displayable: False
+                    filter_from_agent: False
+                    complex_data_type_name: "lightning__dateType"
+                "availableSlots": list[object]
+                    label: "Available Slots"
+                    description: "List of available time slots"
+                    is_displayable: True
+                    filter_from_agent: False
+                    complex_data_type_name: "lightning__textType"
+                "slotCount": integer
+                    label: "Slot Count"
+                    description: "Number of available slots"
+                    is_displayable: False
+                    filter_from_agent: False
+        Reschedule_Onco_Service_Appointment:
+            description: |
+                Reschedule a Service Appointment for the selected date and time slot. Call this after the user confirms their selected time slot.
+            label: "Reschedule Onco Service Appointment"
+            require_user_confirmation: False
+            include_in_progress_indicator: False
+            source: "Reschedule_Onco_Service_Appointment"
+            target: "apex://RescheduleOncoServiceAppointment"
+                                                                                                                                                                                                                                                        
+            inputs:
+                "appointmentDate": date
+                    description: |
+                      The date selected by the user. Format: yyyy-MM-dd
+                    label: "Appointment Date"
+                    is_required: True
+                    is_user_input: False
+                    complex_data_type_name: "lightning__dateType"
+                "serviceAppointmentId": string
+                    description: |
+                      The Id of the Service Appointment
+                    label: "Service Appointment Id"
+                    is_required: True
+                    is_user_input: False
+                "timeSlot": string
+                    description: |
+                      The time slot selected by the user. Format: HH:mm - HH:mm (e.g. 10:00 - 10:30)
+                    label: "Time Slot"
+                    is_required: True
+                    is_user_input: True
+                                                                                                                                                                                                                                                        
+            outputs:
+                "message": string
+                    description: |
+                      Success or error message to show the user
+                    label: "Message"
+                    is_displayable: True
+                    filter_from_agent: False
+                "success": boolean
+                    description: |
+                      True if appointment was rescheduled successfully
+                    label: "Success"
+                    is_displayable: False
+                    filter_from_agent: False
+
+subagent Appointment_Cancellation_Management:
+    label: "Appointment Cancellation Management"
+    description: "Handles appointment cancellation flow."
+    reasoning:
+        instructions: ->
+            |You are handling appointment cancelation.
+             Own ALL user input from start to finish.
+             Do NOT return to topic_selector until STEP 5 is complete.
+             STEP 1: Ask for Appointment Number:
+                     "Please provide your Appointment Number to cancel (e.g. SA-0001)."
+             STEP 2: When user provides SA- number:
+                     Show confirmation:
+                     "Are you sure you want to cancel appointment 🔖Appointment: [AppointmentNumber]?
+                      Reply YES to confirm or NO to go back."
+             STEP 3: If YES: IMMEDIATELY Call Cancel_Onco_Appointment action.
+                     DO NOT transition anywhere after action completes.
+                     DO NOT go to topic_selector yet.
+                     Wait for action to complete, then:
+                     If {!@variables.Cancelation_Completed}==True.
+                            Show this message to user:
+                            ✅ Appointment successfully Canceled!
+                            🔖 Appointment Number: [Service Appointment Number output]
+                            [message output from action]
+                            Ask: "Is there anything else I can help you with?"
+                        If user says Yes: Set @variables.UserChoice = null
+                                            Set @variables.Cancelation_Completed = False
+                                            Transition to @subagent.Menu
+                        If user says No: Say "Thank you! Have a great day. Goodbye! 👋"
+                                            End conversation.
+
+                     If @outputs.success == False:
+                        Show the message output from the action.
+                        Say "Sorry, there was an issue creating your appointment.
+                            Would you like to try again?"
+                        If Yes: Go back to STEP 1.
+                        If No: Transition to @subagent.Menu.
+
+             STEP 4: If user says NO at confirmation:
+                     Go back to STEP 1 and show dates again.
+             STEP 5: If user says Yes to "anything else":
+                     Set UserChoice = null.
+                     Set Cancelation_Completed = False.
+                     Transition to topic_selector.
+
+        actions:
+            Onco_Cancel_Appointment: @actions.Onco_Cancel_Appointment
+                with appointmentNumber = ...
+                with patientId = @variables.VerifiedCustomerId
+                set @variables.Cancelation_Completed = @outputs.success
+
+
+
+    actions:
+        Onco_Cancel_Appointment:
+            description: |
+                Cancel Service Appointment
+            label: "Onco Cancel Appointment"
+            require_user_confirmation: False
+            include_in_progress_indicator: True
+            progress_indicator_message: "Cancelling Appointment"
+            source: "Onco_Cancel_Appointment"
+            target: "flow://Onco_Cancel_Appointment"
+                                                        
+            inputs:
+                "appointmentNumber": string
+                    description: |
+                      Stores Appointment Number
+                    label: "appointmentNumber"
+                    is_required: True
+                    is_user_input: True
+                "patientId": string
+                    description: |
+                      Stores Patient Id
+                    label: "patientId"
+                    is_required: True
+                    is_user_input: False
+                                                        
+            outputs:
+                "message": string
+                    description: |
+                      Stores Message
+                    label: "message"
+                    is_displayable: True
+                    filter_from_agent: False
+                "success": boolean
+                    description: |
+                      Stores Success
+                    label: "success"
+                    is_displayable: False
+                    filter_from_agent: False
